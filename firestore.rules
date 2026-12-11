@@ -1,0 +1,97 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{db}/documents {
+    function signedIn() { return request.auth != null; }
+    function me() { return request.auth.uid; }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+    function chat(id) { return get(/databases/$(db)/documents/chats/$(id)).data; }
+    function isMember(id) { return signedIn() && me() in chat(id).members; }
+    function myEmail(phone) { return phone.matches('[+][0-9]+') &&
+      request.auth.token.email == 'p' + phone[1:phone.size()] + '@zeechat.example.com'; }
+    // A map field in which only my own key may change.
+    function onlyMine(field) {
+      return request.resource.data.get(field, {}).diff(resource.data.get(field, {}))
+        .affectedKeys().hasOnly([me()]);
+    }
+    // A list to which only I may be added.
+    function addsMe(field) {
+      return request.resource.data.get(field, []).toSet()
+          .difference(resource.data.get(field, []).toSet()).hasOnly([me()])
+        && resource.data.get(field, []).toSet()
+          .difference(request.resource.data.get(field, []).toSet()).size() == 0;
+    }
+
+    // Look-ups only work if you already know the number or user id: no listing.
+    match /phones/{phone} {
+      allow get: if signedIn();
+      allow create: if signedIn() && myEmail(phone)
+        && request.resource.data.keys().hasOnly(['uid']) && request.resource.data.uid == me();
+    }
+    match /users/{uid} {
+      allow get: if signedIn();
+      allow create, update: if signedIn() && me() == uid && myEmail(request.resource.data.phone);
+    }
+
+    match /chats/{chatId} {
+      allow get: if signedIn() && (resource == null || me() in resource.data.members);
+      allow list: if signedIn() && me() in resource.data.members;
+      allow create: if signedIn() && me() in request.resource.data.members
+        && (request.resource.data.isGroup
+            ? request.resource.data.admins == [me()]
+            : request.resource.data.members.size() == 2
+              && chatId == request.resource.data.members[0] + '_' + request.resource.data.members[1]);
+      allow update: if signedIn() && me() in resource.data.members && (
+        changed().hasOnly(['lastText', 'lastSenderId', 'lastType', 'lastAt', 'unread', 'typing'])
+        || (resource.data.isGroup && me() in resource.data.admins
+            && changed().hasOnly(['members', 'name', 'photoUrl']))
+        || (resource.data.isGroup && changed().hasOnly(['members', 'admins'])
+            && resource.data.members.toSet().difference(request.resource.data.members.toSet()).hasOnly([me()])
+            && request.resource.data.members.toSet().difference(resource.data.members.toSet()).size() == 0
+            && request.resource.data.admins.toSet().difference(resource.data.admins.toSet()).size() == 0
+            && resource.data.admins.toSet().difference(request.resource.data.admins.toSet()).hasOnly([me()])));
+
+      match /messages/{msgId} {
+        allow read: if isMember(chatId);
+        allow create: if isMember(chatId) && request.resource.data.senderId == me();
+        allow update: if isMember(chatId) && (
+          (changed().hasOnly(['reactions', 'votes', 'readBy', 'deliveredTo'])
+            && onlyMine('reactions') && onlyMine('votes') && addsMe('readBy') && addsMe('deliveredTo'))
+          || (resource.data.senderId == me() && changed().hasOnly(['deleted', 'text', 'transcript',
+              'transcriptLang', 'transcriptState', 'mediaUrl', 'fileName', 'pollOptions', 'lat', 'lng', 'liveUntil'])));
+      }
+      match /media/{mediaId}/chunks/{n} {
+        allow read, create: if isMember(chatId);
+      }
+    }
+
+    match /statuses/{id} {
+      allow read: if signedIn() && me() in resource.data.audience;
+      allow create: if signedIn() && request.resource.data.ownerId == me();
+      allow delete: if signedIn() && resource.data.ownerId == me();
+      allow update: if signedIn() && me() in resource.data.audience
+        && changed().hasOnly(['viewers']) && addsMe('viewers');
+      match /access/{a} {
+        allow create: if signedIn() && request.resource.data.ownerId == me();
+      }
+      match /media/{m}/chunks/{n} {
+        allow read: if signedIn()
+          && me() in get(/databases/$(db)/documents/statuses/$(id)/access/audience).data.audience;
+        allow create: if signedIn()
+          && get(/databases/$(db)/documents/statuses/$(id)/access/audience).data.ownerId == me();
+      }
+    }
+
+    match /calls/{callId} {
+      allow read: if signedIn() && (resource.data.calleeId == me() || me() in resource.data.participants);
+      allow create: if signedIn() && request.resource.data.callerId == me()
+        && request.resource.data.participants == [me(), request.resource.data.calleeId]
+        && request.resource.data.calleeId != me();
+      allow update: if signedIn() && me() in resource.data.participants
+        && changed().hasOnly(['state', 'offer', 'answer', 'startedAt', 'endedAt']);
+      match /{sub}/{docId} {
+        allow read, create: if signedIn()
+          && me() in get(/databases/$(db)/documents/calls/$(callId)).data.participants;
+      }
+    }
+  }
+}
